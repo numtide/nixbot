@@ -274,6 +274,20 @@ in
       };
     };
 
+    restartAfterEffects = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Whether a configuration switch that changes nixbot lets the running
+        effects end before nixbot restarts. Enable it when an effect deploys
+        the host that runs nixbot: a restart during the switch kills that
+        effect, and nixbot records the deploy as failed.
+
+        The switch then sends a reload, and does not wait for the new nixbot
+        to become healthy. `systemctl reload nixbot` does the same by hand.
+      '';
+    };
+
     buildSystems = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ pkgs.stdenv.hostPlatform.system ];
@@ -1225,7 +1239,11 @@ in
         HOME = "/var/lib/nixbot";
       };
 
+      reloadIfChanged = cfg.restartAfterEffects;
+
       serviceConfig = {
+        # nixbot lets the running effects end, then exits.
+        ExecReload = "${lib.getExe' pkgs.coreutils "kill"} -HUP $MAINPID";
         ExecStart = "${lib.getExe' packages.nixbot "nixbot"} --config ${serviceConfig}";
         # Fail activation if the service never becomes healthy.
         # With nginx the engine only listens on the unix socket; probe
@@ -1261,7 +1279,10 @@ in
         # stop would yank the listening socket's path.
         RuntimeDirectoryPreserve = true;
         WorkingDirectory = "/var/lib/nixbot";
-        Restart = "on-failure";
+        # Also after a clean exit: that is how nixbot ends for a reload.
+        # Not a status of its own: switch-to-configuration reports a
+        # unit that waits for its restart with a non-zero status as failed.
+        Restart = "always";
         RestartSec = 5;
         # Signal only the main process on stop. The default
         # control-group mode also SIGTERMs in-flight `nix build`

@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import signal
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
@@ -479,12 +480,21 @@ def _uvicorn_configs(
     return configs
 
 
-async def _serve(app: FastAPI, configs: list[uvicorn.Config]) -> None:
+async def _exit_on(stop: asyncio.Event, servers: list[uvicorn.Server]) -> None:
+    """End the servers as a signal does: requests in flight finish first."""
+    await stop.wait()
+    for server in servers:
+        server.should_exit = True
+
+
+async def _serve(
+    app: FastAPI, configs: list[uvicorn.Config], stop: asyncio.Event | None = None
+) -> None:
     """Serve all listeners over one app, running the ASGI lifespan once
     (per-server lifespans would start the app once per listener:
     duplicate LISTEN connection, double SSE event delivery).
 
-    Returns when the first server exits (signal). The rest are
+    Returns when the first server exits (signal or `stop`). The rest are
     cancelled. Each uvicorn server installs its own signal handlers;
     with two servers only the last one wins, so the other would never
     stop on its own.
@@ -492,11 +502,16 @@ async def _serve(app: FastAPI, configs: list[uvicorn.Config]) -> None:
     servers = [uvicorn.Server(cfg) for cfg in configs]
     async with app.router.lifespan_context(app):
         tasks = [asyncio.create_task(server.serve()) for server in servers]
+        stopper = (
+            asyncio.create_task(_exit_on(stop, servers)) if stop is not None else None
+        )
         try:
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
         finally:
+            if stopper is not None:
+                tasks.append(stopper)
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -538,9 +553,12 @@ async def run_service(config: Config) -> None:
         poller = PollingService(polled, PollSink(), config.pull_based.poll_spread)
         poller.start()
 
+    loop = asyncio.get_running_loop()
     try:
-        await _serve(app, _uvicorn_configs(config, app))
+        loop.add_signal_handler(signal.SIGHUP, service.request_restart)
+        await _serve(app, _uvicorn_configs(config, app), service.restart_ready)
     finally:
+        loop.remove_signal_handler(signal.SIGHUP)
         if poller is not None:
             await poller.stop()
         for task in tasks:

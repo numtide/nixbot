@@ -408,6 +408,20 @@ Options:
 - `buildOnDestination`: build on the host. Needs `destinationPkgs`, a nixpkgs
   that can be built there.
 
+### Deploying the machine that runs nixbot
+
+An effect is a child of nixbot. A switch that restarts nixbot kills the effect
+that started the switch, and nixbot then records the deploy as failed
+("interrupted by a service restart").
+
+Set `services.nixbot.restartAfterEffects = true` on that machine. The switch
+then reloads nixbot: nixbot starts no new work, lets the running effects end,
+and restarts with its new configuration. Builds do not delay the restart. They
+resume after it. `systemctl reload nixbot` does the same by hand.
+
+The switch no longer waits for the new nixbot to become healthy, so it cannot
+fail when nixbot does not start. Watch the unit for that.
+
 ## Pushable repository checkout
 
 Effects that modify the repository (auto-updates, formatting bots) can ask

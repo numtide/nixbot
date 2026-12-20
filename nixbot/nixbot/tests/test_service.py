@@ -7,6 +7,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import os
+import signal
 import socket
 import time
 from pathlib import Path
@@ -1391,6 +1393,80 @@ async def test_health_serves_while_startup_blocks(
                 msg = "server did not bind while startup was blocked"
                 raise AssertionError(msg)
         assert response.status_code == 200
+    finally:
+        runner.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await runner
+
+
+async def test_restart_waits_for_effects_but_not_for_builds(
+    service: CIService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A deploy effect that updates the host of nixbot must see its own
+    end: a restart that cuts it short records a good deploy as failed."""
+    started = {kind: asyncio.Event() for kind in ("effect", "rerun")}
+    release_effect = asyncio.Event()
+    late_effect_ran = False
+
+    async def dispatch(item: Any) -> None:
+        nonlocal late_effect_ran
+        if item.dedup_key == "late":
+            late_effect_ran = True
+            return
+        started[item.kind].set()
+        if item.kind == "effect":
+            await release_effect.wait()
+        else:
+            await asyncio.sleep(3600)
+
+    monkeypatch.setattr(service, "_dispatch_work", dispatch)
+    await service.enqueue_work("effect", "deploy", {})
+    await service.enqueue_work("rerun", "build", {})
+    loop = asyncio.create_task(service.work_loop())
+    try:
+        for event in started.values():
+            await wait_started(event, loop)
+        service.request_restart()
+        await service.enqueue_work("effect", "late", {})
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(service.restart_ready.wait(), timeout=1)
+
+        release_effect.set()
+        await asyncio.wait_for(loop, timeout=30)
+        assert service.restart_ready.is_set()
+        assert not late_effect_ran
+        assert (
+            await service.pool.fetchval(
+                "SELECT status FROM work_queue WHERE dedup_key = 'late'"
+            )
+            == "pending"
+        )
+    finally:
+        loop.cancel()
+        await service.aclose()
+
+
+async def test_sighup_ends_the_service_for_a_restart(
+    postgres_dsn: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    config = make_config(postgres_dsn, tmp_path / "state", http_port=port)
+
+    started = asyncio.Event()
+
+    async def startup(service: object) -> None:
+        started.set()
+
+    monkeypatch.setattr("nixbot.bootstrap._startup", startup)
+    runner = asyncio.create_task(run_service(config))
+    try:
+        await wait_started(started, runner)
+        # the default action of SIGHUP would end the test run
+        assert signal.getsignal(signal.SIGHUP) is not signal.SIG_DFL
+        os.kill(os.getpid(), signal.SIGHUP)
+        await asyncio.wait_for(runner, timeout=30)
     finally:
         runner.cancel()
         with contextlib.suppress(asyncio.CancelledError):

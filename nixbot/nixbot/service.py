@@ -93,6 +93,9 @@ DISCOVERY_INTERVAL = 60 * 60
 REFRESH_COOLDOWN = 60
 MAINTENANCE_INTERVAL = 60 * 60
 
+# Work that a restart cannot resume: a started effect never runs again.
+UNRESUMABLE_KINDS = frozenset({"effect", "scheduled"})
+
 
 class PullBasedCredentialsProvider:
     """Per-repo SSH credentials for pull-based repositories."""
@@ -218,6 +221,10 @@ class CIService:
     # rows started after this are live deploys, not crash leftovers.
     _started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     event_listings: EventListingCache = field(default_factory=EventListingCache)
+    # request_restart sets the first. The dispatcher then claims nothing
+    # more, and sets the second when the UNRESUMABLE_KINDS work has ended.
+    _restart_requested: bool = False
+    restart_ready: asyncio.Event = field(default_factory=asyncio.Event)
 
     @property
     def forge_pr(self) -> ForgePrClient:
@@ -611,13 +618,23 @@ class CIService:
         await WorkQueue(self.pool).enqueue(kind, dedup_key, payload, delay=delay)
         self._work_event.set()
 
+    def request_restart(self) -> None:
+        """Restart without the loss of an effect (SIGHUP). A stop cuts the
+        running effects short, and recovery then records them as failed.
+        Here they end first. Builds do not delay the restart: recovery
+        resumes them."""
+        self._restart_requested = True
+        self._work_event.set()
+
     def wake_work(self) -> None:
         self._work_event.set()
 
     async def work_loop(self) -> None:
-        """Single dispatcher: claims queued intent and executes it."""
+        """Single dispatcher: claims queued intent and executes it.
+        Returns only for a restart (see request_restart)."""
         queue = WorkQueue(self.pool)
-        while True:
+        unresumable: set[asyncio.Task] = set()
+        while not self._restart_requested:
             try:
                 item = await queue.claim_next()
             except Exception:
@@ -628,7 +645,14 @@ class CIService:
                     await asyncio.wait_for(self._work_event.wait(), timeout=5)
                 self._work_event.clear()
                 continue
-            self._spawn(self._execute_work(queue, item))
+            task = self._spawn(self._execute_work(queue, item))
+            if item.kind in UNRESUMABLE_KINDS:
+                unresumable.add(task)
+                task.add_done_callback(unresumable.discard)
+        logger.info("restart requested", extra={"waiting_for": len(unresumable)})
+        while unresumable:
+            await asyncio.wait(unresumable)
+        self.restart_ready.set()
 
     async def drain_work(self) -> None:
         """Execute claimable work to completion (tests)."""
