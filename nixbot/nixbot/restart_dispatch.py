@@ -11,6 +11,7 @@ import logging
 from typing import TYPE_CHECKING
 
 from . import db
+from .build_reuse import reused_by
 from .db import BuildStatus
 from .db_gen import builds as builds_q
 from .db_gen import maintenance as q
@@ -93,7 +94,9 @@ async def rerun(
         build = await builds_q.get_build(o.pool, id_=build_id)
         if build is None:
             return
-        await o.reporter.build_restarted(event_for_build(info, build), build, attr)
+        event = event_for_build(info, build)
+        for target in (event, *await reused_by(o, event, build)):
+            await o.reporter.build_restarted(target, build, attr)
     results = await find_unfinished_builds(s.pool, build_id=build_id)
     resumable = results[0] if results else None
     if resumable is None:
@@ -188,7 +191,8 @@ async def _report_interrupted(s: CIService, resumable: ResumableBuild) -> None:
     event = await change_event_for(s, resumable)
     if build is None or event is None:
         return
-    await s.orchestrator.reporter.eval_finished(event, build, EvalReport(success=False))
-    await s.orchestrator.reporter.build_finished(
-        event, build, BuildResult(BuildStatus.FAILED, build.status_generation, [])
-    )
+    result = BuildResult(BuildStatus.FAILED, build.status_generation, [])
+    reporter = s.orchestrator.reporter
+    for target in (event, *await reused_by(s.orchestrator, event, build)):
+        await reporter.eval_finished(target, build, EvalReport(success=False))
+        await reporter.build_finished(target, build, result)

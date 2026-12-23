@@ -242,12 +242,12 @@ async def _settle_aborted(
         await o.reporter.eval_finished(
             event, build, EvalReport(success=False, error=error)
         )
-    await o.reporter.build_finished(
-        event, build, BuildResult(status, build.status_generation, [])
-    )
+    result = BuildResult(status, build.status_generation, [])
+    await o.reporter.build_finished(event, build, result)
     await o.finish_linked(
+        event,
         build,
-        BuildResult(status, build.status_generation, []),
+        result,
         eval_success=None if status == BuildStatus.CANCELLED else False,
     )
     refreshed = await q.get_build(o.pool, id_=build.id_)
@@ -597,25 +597,18 @@ async def build_attributes(  # noqa: PLR0913
         await db.set_build_status(
             o.pool, build.id_, BuildStatus.FAILED, error=post_process_error
         )
-    await o.reporter.build_finished(
-        event,
-        build,
-        BuildResult(
-            status,
-            generation,
-            schedule_result.results,
-            attr_statuses={
-                r.attr: r.status
-                for r in await q.attribute_statuses(o.pool, build_id=build.id_)
-            },
-            attr_prefix=BranchConfig.load(worktree_path).attribute,
-        ),
+    build_result = BuildResult(
+        status,
+        generation,
+        schedule_result.results,
+        attr_statuses={
+            r.attr: r.status
+            for r in await q.attribute_statuses(o.pool, build_id=build.id_)
+        },
+        attr_prefix=BranchConfig.load(worktree_path).attribute,
     )
-    await o.finish_linked(
-        build,
-        BuildResult(status, generation, schedule_result.results),
-        eval_success=True,
-    )
+    await o.reporter.build_finished(event, build, build_result)
+    await o.finish_linked(event, build, build_result, eval_success=True)
     o.release_run(build.id_)
     await after_build(
         o, event, build, status, worktree_path=worktree_path, credentials=credentials

@@ -627,14 +627,17 @@ class Orchestrator:
 
     async def finish_linked(
         self,
+        event: ChangeEvent,
         build: BuildRecord,
         result: BuildResult,
         *,
         eval_success: bool | None = None,
     ) -> None:
-        """Final status fan-out for second contexts attached to this
-        build. eval_success is None when no eval result exists."""
-        await build_reuse.finish_linked(self, build, result, eval_success=eval_success)
+        """Final status fan-out for the other commits of this build. See
+        build_reuse.finish_linked."""
+        await build_reuse.finish_linked(
+            self, event, build, result, eval_success=eval_success
+        )
 
     async def post_process_skipped(
         self, event: ChangeEvent, skipped: list[tuple[str, str]]

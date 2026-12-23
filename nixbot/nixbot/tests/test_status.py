@@ -85,12 +85,15 @@ class MemoryCommitStatuses:
     ) -> None:
         self.rows[(project_id, sha, context)] = status
 
-    async def failed(self, project_id: int, sha: str) -> dict[str, str | None]:
+    async def unsettled(self, project_id: int, sha: str) -> dict[str, PostedStatus]:
         return {
-            context: status.attr
+            context: status
             for (project, head, context), status in self.rows.items()
             if (project, head) == (project_id, sha)
-            and status.state is StatusState.failure
+            and (
+                status.state is StatusState.failure
+                or (status.state is StatusState.pending and status.attr is not None)
+            )
         }
 
 
@@ -248,6 +251,34 @@ async def test_build_restarted_posts_pending_new_runs() -> None:
         ("nixbot/nix-eval", StatusState.pending),
         ("nixbot/nix-build", StatusState.pending),
     ]
+
+
+@pytest.mark.parametrize(
+    ("status", "state"),
+    [
+        (AttributeStatus.succeeded, StatusState.success),
+        (AttributeStatus.failed, StatusState.failure),
+    ],
+)
+async def test_restarted_attribute_does_not_stay_pending(
+    status: AttributeStatus, state: StatusState
+) -> None:
+    reporter, poster, _store = make_reporter()
+    result = BuildResult(
+        "failed", 1, [attr_result("a", AttributeStatus.failed)], {"a": "failed"}
+    )
+    await reporter.build_finished(EVENT, BUILD, result)
+    await reporter.build_restarted(EVENT, BUILD, "a")
+    context = poster.posts[0].context
+    assert poster.posts[-2].context == context
+    assert poster.posts[-2].state is StatusState.pending
+    poster.posts.clear()
+
+    result = BuildResult(
+        status.value, 2, [attr_result("a", status)], {"a": status.value}
+    )
+    await reporter.build_finished(EVENT, BUILD, result)
+    assert [p.state for p in poster.posts if p.context == context] == [state]
 
 
 def test_eval_description_warning_count() -> None:
@@ -487,14 +518,14 @@ async def test_success_flip_on_rebuild() -> None:
         BUILD,
         BuildResult("failed", 1, [attr_result("flaky", AttributeStatus.failed)]),
     )
-    assert context in await store.failed(1, "sha1")
+    assert context in await store.unsettled(1, "sha1")
     # Rebuild succeeds: status flipped, record cleared.
     await reporter.build_finished(
         EVENT,
         BUILD,
         BuildResult("succeeded", 2, [attr_result("flaky", AttributeStatus.succeeded)]),
     )
-    assert context not in await store.failed(1, "sha1")
+    assert context not in await store.unsettled(1, "sha1")
     flip = [p for p in poster.posts if p.context == context]
     assert [p.state for p in flip] == [StatusState.failure, StatusState.success]
 
@@ -517,7 +548,7 @@ async def test_cancelled_attributes_are_recorded_as_failures() -> None:
         BuildResult("cancelled", 1, [attr_result("a", AttributeStatus.cancelled)]),
     )
     context = attr_status_context("github", "acme/widget", "a")
-    assert context in await store.failed(1, "sha1")
+    assert context in await store.unsettled(1, "sha1")
     combined = next(p for p in poster.posts if p.context == "nixbot/nix-build")
     assert combined.state == StatusState.error
 
@@ -642,7 +673,7 @@ async def test_success_flip_for_attributes_outside_the_rerun_subset() -> None:
             attr_statuses={"a": "succeeded", "b": "succeeded"},
         ),
     )
-    assert context not in await store.failed(1, "sha1")
+    assert context not in await store.unsettled(1, "sha1")
     assert [p.state for p in poster.posts if p.context == context] == [
         StatusState.success
     ]
@@ -976,4 +1007,4 @@ async def test_failure_of_an_attribute_no_longer_built_is_resolved() -> None:
         "checks.x": (StatusState.success, "succeeded"),
         "checks.gone": (StatusState.success, "not part of this build"),
     }
-    assert await statuses.failed(1, "sha1") == {}
+    assert await statuses.unsettled(1, "sha1") == {}

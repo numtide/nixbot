@@ -220,12 +220,14 @@ async def test_commit_status_store(pool: asyncpg.Pool) -> None:
     assert await store.get(project_id, "sha", "ctx") == PostedStatus(
         StatusState.failure, "flaky", 555
     )
-    assert await store.failed(project_id, "sha") == {"ctx": "flaky"}
+    assert await store.unsettled(project_id, "sha") == {
+        "ctx": PostedStatus(StatusState.failure, "flaky")
+    }
     # A later post on the commit takes over.
     await store.set(
         project_id, "sha", "ctx", PostedStatus(StatusState.success, None, 777)
     )
-    assert await store.failed(project_id, "sha") == {}
+    assert await store.unsettled(project_id, "sha") == {}
     assert await store.get(project_id, "sha", "ctx") == PostedStatus(
         StatusState.success, None, 777
     )
