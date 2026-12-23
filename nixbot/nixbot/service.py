@@ -17,6 +17,7 @@ from fnmatch import fnmatch
 from typing import TYPE_CHECKING, Any
 
 from . import approval, db, discovery, restart_dispatch, schedule_runner
+from .build_reuse import reused_by
 from .config import ScheduleWhen
 from .db import BuildStatus
 from .db_gen import approvals as approvals_q
@@ -775,18 +776,16 @@ class CIService:
         if isinstance(reporter, RetryingReporter):
             # The wrapper would enqueue a competing item on failure.
             reporter = reporter.inner
+        # Per-attribute statuses were already posted (or cached) inline.
+        result = BuildResult(
+            build.status,
+            build.status_generation,
+            [],
+            attr_statuses={row.attr: row.status for row in rows},
+        )
         try:
-            # Per-attribute statuses were already posted (or cached) inline.
-            await reporter.build_finished(
-                event,
-                build,
-                BuildResult(
-                    build.status,
-                    build.status_generation,
-                    [],
-                    attr_statuses={row.attr: row.status for row in rows},
-                ),
-            )
+            for target in (event, *await reused_by(self.orchestrator, event, build)):
+                await reporter.build_finished(target, build, result)
         except Exception as e:
             raise TransientError(
                 str(e), retry_after=getattr(e, "retry_after", None)
@@ -922,9 +921,10 @@ class CIService:
         if project is None:
             return
         change = event_for_build(repo_info(project), build)
-        await self.orchestrator.reporter.build_finished(
-            change, build, BuildResult(status, generation, [])
-        )
+        o = self.orchestrator
+        result = BuildResult(status, generation, [])
+        for target in (change, *await reused_by(o, change, build)):
+            await o.reporter.build_finished(target, build, result)
 
     # -- background loops ---------------------------------------------------
 
