@@ -6,18 +6,16 @@
 from __future__ import annotations
 
 __all__: collections.abc.Sequence[str] = (
+    "FailedCommitStatusesRow",
     "GetCommitStatusRow",
     "QueryResults",
-    "UnsettledCommitStatusesRow",
+    "failed_commit_statuses",
     "get_commit_status",
     "latest_build_for_sha",
-    "other_shas_of_build",
-    "unsettled_commit_statuses",
     "upsert_commit_status",
 )
 
 import dataclasses
-import operator
 import typing
 
 if typing.TYPE_CHECKING:
@@ -38,9 +36,8 @@ class GetCommitStatusRow:
 
 
 @dataclasses.dataclass()
-class UnsettledCommitStatusesRow:
+class FailedCommitStatusesRow:
     context: str
-    state: str
     attr: str | None
 
 
@@ -51,24 +48,16 @@ WHERE project_id = $1 AND sha = $2 AND context = $3
 """
 
 UPSERT_COMMIT_STATUS: typing.Final[str] = """-- name: UpsertCommitStatus :exec
-INSERT INTO commit_statuses (project_id, sha, context, state, attr, run_id, build_id)
-VALUES ($1, $2, $3, $4, $5, $6, $7)
+INSERT INTO commit_statuses (project_id, sha, context, state, attr, run_id)
+VALUES ($1, $2, $3, $4, $5, $6)
 ON CONFLICT (project_id, sha, context)
 DO UPDATE SET state = EXCLUDED.state, attr = EXCLUDED.attr,
-              run_id = EXCLUDED.run_id, build_id = EXCLUDED.build_id,
-              updated_at = now()
+              run_id = EXCLUDED.run_id, updated_at = now()
 """
 
-UNSETTLED_COMMIT_STATUSES: typing.Final[str] = """-- name: UnsettledCommitStatuses :many
-SELECT context, state, attr FROM commit_statuses
-WHERE project_id = $1 AND sha = $2
-  AND (state = 'failure' OR (state = 'pending' AND attr IS NOT NULL))
-"""
-
-OTHER_SHAS_OF_BUILD: typing.Final[str] = """-- name: OtherShasOfBuild :many
-SELECT sha FROM commit_statuses
-WHERE project_id = $1 AND build_id = $2 AND sha <> $3 AND context = $4
-ORDER BY sha
+FAILED_COMMIT_STATUSES: typing.Final[str] = """-- name: FailedCommitStatuses :many
+SELECT context, attr FROM commit_statuses
+WHERE project_id = $1 AND sha = $2 AND state = 'failure'
 """
 
 LATEST_BUILD_FOR_SHA: typing.Final[str] = """-- name: LatestBuildForSha :one
@@ -126,19 +115,15 @@ async def get_commit_status(conn: ConnectionLike, *, project_id: int, sha: str, 
     return GetCommitStatusRow(state=row[0], attr=row[1], run_id=row[2])
 
 
-async def upsert_commit_status(conn: ConnectionLike, *, project_id: int, sha: str, context: str, state: str, attr: str | None, run_id: int | None, build_id: int | None) -> None:
-    await conn.execute(UPSERT_COMMIT_STATUS, project_id, sha, context, state, attr, run_id, build_id)
+async def upsert_commit_status(conn: ConnectionLike, *, project_id: int, sha: str, context: str, state: str, attr: str | None, run_id: int | None) -> None:
+    await conn.execute(UPSERT_COMMIT_STATUS, project_id, sha, context, state, attr, run_id)
 
 
-def unsettled_commit_statuses(conn: ConnectionLike, *, project_id: int, sha: str) -> QueryResults[UnsettledCommitStatusesRow]:
-    def _decode_hook(row: asyncpg.Record) -> UnsettledCommitStatusesRow:
-        return UnsettledCommitStatusesRow(context=row[0], state=row[1], attr=row[2])
+def failed_commit_statuses(conn: ConnectionLike, *, project_id: int, sha: str) -> QueryResults[FailedCommitStatusesRow]:
+    def _decode_hook(row: asyncpg.Record) -> FailedCommitStatusesRow:
+        return FailedCommitStatusesRow(context=row[0], attr=row[1])
 
-    return QueryResults(conn, UNSETTLED_COMMIT_STATUSES, _decode_hook, project_id, sha)
-
-
-def other_shas_of_build(conn: ConnectionLike, *, project_id: int, build_id: int | None, sha: str, context: str) -> QueryResults[str]:
-    return QueryResults(conn, OTHER_SHAS_OF_BUILD, operator.itemgetter(0), project_id, build_id, sha, context)
+    return QueryResults(conn, FAILED_COMMIT_STATUSES, _decode_hook, project_id, sha)
 
 
 async def latest_build_for_sha(conn: ConnectionLike, *, project_id: int, commit_sha: str) -> int | None:

@@ -12,7 +12,6 @@ import asyncio
 import contextlib
 import json
 import logging
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from .after_build import after_build
@@ -20,7 +19,6 @@ from .canceller import RegisterOutcome
 from .db import BuildStatus
 from .db_gen import builds as builds_q
 from .db_gen import maintenance as q
-from .db_gen import statuses as statuses_q
 from .effects_run import post_effects_summary
 from .events import BuildResult, EvalReport
 from .gcroots import GcrootRegistrationError
@@ -99,60 +97,27 @@ async def replay_effect_statuses(
     await post_effects_summary(o, event, build)
 
 
-async def reused_by(
-    o: Orchestrator, event: ChangeEvent, build: BuildRecord
-) -> list[ChangeEvent]:
-    """The other commits whose checks show this build: they reused it
-    before a restart, or were attached to it before a crash. A commit
-    with a newer build is not among them. Only for posting statuses:
-    branch and PR are those of `event`."""
-    shas = await statuses_q.other_shas_of_build(
-        o.pool,
-        project_id=build.project_id,
-        build_id=build.id_,
-        sha=event.commit_sha,
-        context=f"{o.config.status_context_prefix}/nix-eval",
-    )
-    return [replace(event, commit_sha=sha) for sha in shas]
-
-
 async def finish_linked(
     o: Orchestrator,
-    event: ChangeEvent,
     build: BuildRecord,
     result: BuildResult,
     *,
     eval_success: bool | None = None,
 ) -> None:
-    """Final status fan-out for the other commits of this build.
-    `event` is the one already reported. eval_success is None when no
-    eval result exists."""
-    linked_events = o.linked_events.pop(build.id_, [])
-    for linked in linked_events:
-        await _post_final(o, linked, build, result, eval_success)
+    """Final status fan-out for second contexts attached to this
+    build. eval_success is None when no eval result exists."""
+    for linked in o.linked_events.pop(build.id_, []):
+        if eval_success is not None:
+            await o.reporter.eval_finished(
+                linked, build, EvalReport(success=eval_success)
+            )
+        elif result.status == BuildStatus.CANCELLED:
+            # Cancel during eval: the linked contexts' nix-eval
+            # status would otherwise stay pending forever.
+            await o.reporter.eval_cancelled(linked, build)
+        await o.reporter.build_finished(linked, build, result)
         await o.deliver_tag(linked, build, result.status)
         await deliver_branch_push(o, linked, build)
-    posted = {linked.commit_sha for linked in linked_events}
-    for reused in await reused_by(o, event, build):
-        if reused.commit_sha not in posted:
-            # No deliveries: this commit had them when it reused the build.
-            await _post_final(o, reused, build, result, eval_success)
-
-
-async def _post_final(
-    o: Orchestrator,
-    event: ChangeEvent,
-    build: BuildRecord,
-    result: BuildResult,
-    eval_success: bool | None,
-) -> None:
-    if eval_success is not None:
-        await o.reporter.eval_finished(event, build, EvalReport(success=eval_success))
-    elif result.status == BuildStatus.CANCELLED:
-        # Cancel during eval: the nix-eval status would otherwise stay
-        # pending forever.
-        await o.reporter.eval_cancelled(event, build)
-    await o.reporter.build_finished(event, build, result)
 
 
 async def deliver_branch_push(

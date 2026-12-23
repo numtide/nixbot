@@ -27,7 +27,7 @@ from nixbot.config import (
 )
 from nixbot.db_gen import approvals as approvals_q
 from nixbot.db_gen import builds as builds_q
-from nixbot.events import BuildResult, ChangeEvent, NullStatusReporter
+from nixbot.events import BuildResult, NullStatusReporter
 from nixbot.forge import DiscoveredRepo
 from nixbot.restart_gate import RestartPending
 from nixbot.schedule_runner import scheduled_worktree_id
@@ -895,82 +895,6 @@ async def test_restart_attribute_while_build_running(
     assert (attr["status"], attr["started_at"] is not None) == ("succeeded", True)
     # 'a' ran in the original run and again for the restart.
     assert sorted(executor.built) == ["a", "a", "b"]
-
-
-@pytest.mark.parametrize("attr", [None, "a"])
-async def test_restart_reports_to_commits_that_reused_the_build(
-    service: CIService,
-    git_repo: tuple[Path, str],
-    monkeypatch: pytest.MonkeyPatch,
-    attr: str | None,
-) -> None:
-    """A commit that reused a failed build must not stay red after a
-    restart of that build. One that has a newer build keeps its result."""
-    from nixbot.build_reuse import replay_terminal_status  # noqa: PLC0415
-    from nixbot.repos import repo_info  # noqa: PLC0415
-    from nixbot.status import ForgeStatusReporter  # noqa: PLC0415
-
-    from .test_orchestrator import FakeExecutor  # noqa: PLC0415
-    from .test_status import FakePoster  # noqa: PLC0415
-
-    repo, sha = git_repo
-
-    async def all_valid(paths: list[str]) -> set[str]:
-        return set(paths)
-
-    monkeypatch.setattr("nixbot.restart_dispatch.check_store_paths", all_valid)
-    pool = service.pool
-    project_id = await seed_project(pool, str(repo))
-    build_id = await insert_build(
-        pool, project_id, commit_sha=sha, status="failed", eval_completed=True
-    )
-    other_id = await insert_build(
-        pool,
-        project_id,
-        number=2,
-        commit_sha="other",
-        tree_hash="other",
-        status="failed",
-    )
-    await pool.execute(
-        "INSERT INTO build_attributes (build_id, attr, system, status, drv_path) "
-        "VALUES ($1, 'a', 'x86_64-linux', 'failed', '/nix/store/a.drv')",
-        build_id,
-    )
-    poster = FakePoster()
-    o = service.orchestrator
-    o.executor = FakeExecutor()
-    o.reporter = ForgeStatusReporter(
-        {"github": poster}, CommitStatusStore(pool), "https://ci.test"
-    )
-    project = await service.repo_store.by_id(project_id)
-    assert project is not None
-    for commit, reused in [
-        (sha, build_id),
-        ("merge", build_id),
-        ("newer", build_id),
-        ("newer", other_id),
-    ]:
-        build = await builds_q.get_build(pool, id_=reused)
-        assert build is not None
-        event = ChangeEvent(repo=repo_info(project), branch="main", commit_sha=commit)
-        await replay_terminal_status(o, event, build)
-    poster.posts.clear()
-
-    if attr is None:
-        await service.restart_build(build_id)
-    else:
-        await service.restart_attribute(build_id, attr)
-    await service.drain_work()
-    await asyncio.gather(*service._tasks)  # noqa: SLF001
-
-    last = {(p.sha, p.context): p.state for p in poster.posts}
-    assert {commit for commit, _ in last} == {sha, "merge"}
-    assert set(last.values()) == {StatusState.success}
-    for commit in (sha, "merge"):
-        assert (commit, "nixbot/nix-build") in last
-    queued = await pool.fetch("SELECT payload FROM work_queue WHERE kind = 'deliver'")
-    assert len(queued) == 1
 
 
 # --- cancel of a non-running build ---------------------------------------

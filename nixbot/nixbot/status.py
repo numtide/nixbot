@@ -127,7 +127,6 @@ class PostedStatus:
     state: StatusState
     attr: str | None = None
     run_id: int | None = None
-    build_id: int | None = None
 
 
 class CommitStatuses(Protocol):
@@ -139,9 +138,8 @@ class CommitStatuses(Protocol):
         self, project_id: int, sha: str, context: str, status: PostedStatus
     ) -> None: ...
 
-    async def unsettled(self, project_id: int, sha: str) -> dict[str, PostedStatus]:
-        """Contexts of the commit that a finished build has to update:
-        failed ones, and attributes that a restart set to pending."""
+    async def failed(self, project_id: int, sha: str) -> dict[str, str | None]:
+        """Failed contexts of the commit, with their attribute."""
         ...
 
 
@@ -172,16 +170,11 @@ class CommitStatusStore:
             state=status.state.value,
             attr=status.attr,
             run_id=status.run_id,
-            build_id=status.build_id,
         )
 
-    async def unsettled(self, project_id: int, sha: str) -> dict[str, PostedStatus]:
-        rows = await q.unsettled_commit_statuses(
-            self.pool, project_id=project_id, sha=sha
-        )
-        return {
-            row.context: PostedStatus(StatusState(row.state), row.attr) for row in rows
-        }
+    async def failed(self, project_id: int, sha: str) -> dict[str, str | None]:
+        rows = await q.failed_commit_statuses(self.pool, project_id=project_id, sha=sha)
+        return {row.context: row.attr for row in rows}
 
 
 # StatusState → (status, conclusion). "error" becomes cancelled so
@@ -441,7 +434,6 @@ class ForgeStatusReporter:
         target_url: str,
         *,
         external_id: str,
-        build_id: int | None = None,
         attr: str | None = None,
         text: str | None = None,
         propagate: bool = False,
@@ -495,7 +487,7 @@ class ForgeStatusReporter:
             )
             return
         await self.statuses.set(
-            repo.id, sha, context, PostedStatus(state, attr, run_id, build_id)
+            repo.id, sha, context, PostedStatus(state, attr, run_id)
         )
 
     async def _post(  # noqa: PLR0913
@@ -519,7 +511,6 @@ class ForgeStatusReporter:
             description,
             self.build_url(event, build),
             external_id=str(build.id_),
-            build_id=build.id_,
             attr=attr,
             text=text,
             propagate=propagate,
@@ -748,7 +739,7 @@ class ForgeStatusReporter:
     ) -> dict[str, int]:
         """Per-attribute failure statuses and success flips over the
         whole build. Returns failed/succeeded/cancelled counts."""
-        unsettled = await self.statuses.unsettled(event.repo.id, event.commit_sha)
+        previously_failed = await self.statuses.failed(event.repo.id, event.commit_sha)
 
         counts = {"failed": 0, "succeeded": 0, "cancelled": 0}
         reported = 0
@@ -761,17 +752,14 @@ class ForgeStatusReporter:
                 attr_prefix,
                 context_prefix=self.context_prefix,
             )
-            previous = unsettled.pop(context, None)
+            was_failed = context in previously_failed
+            previously_failed.pop(context, None)
             if status in FAILED_STATUS_STATES:
                 result = detail.get(attr)
-                if (
-                    previous is not None
-                    and previous.state is StatusState.failure
-                    and result is None
-                ):
+                if was_failed and result is None:
                     # Already posted with error detail.
                     continue
-                if previous is None:
+                if not was_failed:
                     # Only new failures consume the report budget;
                     # previously-failed contexts always re-post so they
                     # can later flip to success.
@@ -793,21 +781,21 @@ class ForgeStatusReporter:
                     attr=attr,
                     text=_fence(error) if error else None,
                 )
-            elif previous is not None:
+            elif was_failed:
                 await self._post(
                     event, build, context, StatusState.success, "succeeded", attr=attr
                 )
         if complete:
             # Failures of attributes this build of the commit no longer
             # has, e.g. after the PR's base dropped them.
-            for context, dropped in unsettled.items():
+            for context, dropped in previously_failed.items():
                 await self._post(
                     event,
                     build,
                     context,
                     StatusState.success,
                     "not part of this build",
-                    attr=dropped.attr,
+                    attr=dropped,
                 )
         return counts
 
