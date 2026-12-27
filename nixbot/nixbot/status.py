@@ -576,6 +576,7 @@ class ForgeStatusReporter:
                 StatusState.pending,
                 "Draft: builds start when it is ready for review",
                 propagate=True,
+                force_new=True,
             )
 
     async def build_started(self, event: ChangeEvent, build: BuildRecord) -> None:
